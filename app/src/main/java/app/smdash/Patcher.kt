@@ -56,7 +56,10 @@ object Patcher {
     // shifted the names by one (a new class `g`): OverlayDashboard V→W, gesture listener F→G.
     // 5214845b… = v0.43: stock **1.22** (2026-11-25 firmware). Same code again; R8 renamed far more this
     // time (OverlayDashboard W→l0, gesture listener G→W, DashboardState f→t) — ported with port_rename.py.
-    const val PATCHED_MD5 = "5214845b314e055a6523ab2bf0da2cfb"
+    // dc6b3376… = v0.46: + smSidebar — the stock's sidebar (OverlaySidebar = sidebar/n) writes
+    // Settings.Global smdash_sidebar = "<gravity>,<visible px>" as its spring starts (T), and "closed"
+    // when its window attaches/detaches, so OverlayService steps our tile out of its way.
+    const val PATCHED_MD5 = "dc6b3376da26be75942e3ef128928cda"
 
     // ── Second patch (since stock 1.19): Screenmate's settings UI is its own app, co.screenmate.settings,
     // updated on its own (an UPDATED_SYSTEM_APP in /data/app). We bind-mount a patched copy whose

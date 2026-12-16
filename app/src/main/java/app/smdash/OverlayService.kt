@@ -195,6 +195,16 @@ class OverlayService : Service() {
 
     private var animator: ValueAnimator? = null
 
+    /** Screenmate's sidebar ("шторка", 640px, left or right edge) covers whatever sits under it, and our
+     *  window stacks above it — so a tile parked there blocks the sidebar's buttons. While the sidebar is
+     *  open we step the tile aside; [dodgeBaseX] is the x it stepped away from (null = not dodging), and
+     *  it goes back there when the sidebar closes. The user's saved position ("ox") is never touched by a
+     *  dodge — but if the user moves/scales/switches the tile meanwhile, that new spot becomes theirs. */
+    private var dodgeBaseX: Int? = null
+    private val sidebarObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = applySidebar(animate = true)
+    }
+
     private val scope = CoroutineScope(Dispatchers.Main)
     private var mockJob: Job? = null
     /** post-forced-start re-assert (boot race guard); cancelled on a new start / switch-to-stock */
@@ -466,6 +476,10 @@ class OverlayService : Service() {
         runCatching {
             contentResolver.registerContentObserver(Settings.Global.getUriFor(G_SUPPRESS), false, suppressObserver)
         }
+        // Where the stock's sidebar is heading (written by the patched stock as it starts to move).
+        runCatching {
+            contentResolver.registerContentObserver(Settings.Global.getUriFor(G_SIDEBAR), false, sidebarObserver)
+        }
         // The high-rate vehicle-data feed gets its own thread so parsing never lands on main.
         val st = HandlerThread("smdash-state").also { it.start() }
         stateThread = st
@@ -717,6 +731,7 @@ class OverlayService : Service() {
      *  the new dashboard), resize the window to the new tile and re-clamp the position. This is
      *  the ONE sanctioned window resize — discrete, outside any gesture, so no per-frame jank. */
     private fun onStyleChanged() {
+        dodgeBaseX = null
         prefs.edit().putString("style", DashStore.style.value.key).apply()
         applyWindowGeometry()
         publishSelection() // keep smdash_style current so the settings panel reflects 5-tap cycling too
@@ -794,6 +809,42 @@ class OverlayService : Service() {
         prefs.edit().putBoolean("ours", true).apply()
         setStockHidden(true) // ours is up → hide the stock dashboard (re-asserted on every reconcile)
         publishSelection()
+        applySidebar(animate = false) // coming up with the sidebar already open → start out of its way
+    }
+
+    /** Stock sidebar state from `smdash_sidebar` = "<gravity>,<visible px>" (3 = left edge, 5 = right).
+     *  Missing/garbled → closed. */
+    private fun readSidebar(): Pair<Int, Int> = runCatching {
+        val (g, w) = Settings.Global.getString(contentResolver, G_SIDEBAR)!!.split(',').map { it.trim().toInt() }
+        g to w.coerceAtLeast(0)
+    }.getOrDefault(0 to 0)
+
+    /** Step the tile out of the sidebar's way, or back to [dodgeBaseX] once it closes. See [dodgeBaseX]. */
+    private fun applySidebar(animate: Boolean) {
+        val v = view ?: return
+        val (side, w) = readSidebar()
+        val base = dodgeBaseX ?: lp.x
+        val vw = (curW() * dashScale.value).roundToInt()
+        val left = base + (curW() - vw) / 2 // the visible tile sits centred in the full-size window
+        val sw = resources.displayMetrics.widthPixels
+        val target = when {
+            w <= 0 -> base
+            side == Gravity.LEFT && left < w + SIDEBAR_GAP ->
+                (base + (w + SIDEBAR_GAP - left)).coerceIn(minX(), maxX())
+            side == Gravity.RIGHT && left + vw > sw - w - SIDEBAR_GAP ->
+                (base - (left + vw - (sw - w - SIDEBAR_GAP))).coerceIn(minX(), maxX())
+            else -> base
+        }
+        dodgeBaseX = if (target != base) base else null
+        if (target == lp.x) return
+        if (animate) {
+            animateTo(toAlpha = dashAlpha.value, toY = lp.y, toX = target)
+        } else {
+            animator?.cancel()
+            lp.x = target
+            runCatching { wm.updateViewLayout(v, lp) }
+            syncTouch()
+        }
     }
 
     private fun readSuppress(): Boolean =
@@ -1026,6 +1077,7 @@ class OverlayService : Service() {
     fun onDrag(dx: Float, dy: Float) {
         val v = view ?: return
         animator?.cancel()
+        dodgeBaseX = null // the user is placing the tile themselves — wherever it lands is theirs
         val h = effH()
         // free drag — the dashboard can even be pulled off the edges; it springs back on release
         lp.x += dx.roundToInt()
@@ -1057,6 +1109,7 @@ class OverlayService : Service() {
     fun onPinch(zoom: Float) {
         if (collapsed) return // scaling only makes sense while open
         animator?.cancel()
+        dodgeBaseX = null
         dashScale.value = (dashScale.value * zoom).coerceIn(MIN_SCALE, 1f)
         // touchView keeps the gesture during the pinch (captured); it's resized at onPinchEnd
     }
@@ -1076,6 +1129,7 @@ class OverlayService : Service() {
 
     private fun expand() {
         collapsed = false
+        dodgeBaseX = null // opened by the user's tap: the x it opens at is persisted as theirs below
         lp.x = clampX(lp.x)
         val ty = prefs.getInt("oy", RESTING_TOP) // open back to the last position
         prefs.edit().putBoolean("collapsed", false).putInt("ox", lp.x).apply()
@@ -1163,6 +1217,7 @@ class OverlayService : Service() {
         runCatching { unregisterReceiver(receiver) }
         runCatching { unregisterReceiver(stateReceiver) }
         runCatching { contentResolver.unregisterContentObserver(suppressObserver) }
+        runCatching { contentResolver.unregisterContentObserver(sidebarObserver) }
         removeEdges()
         runCatching { stateThread?.quitSafely() }
         stateThread = null
@@ -1210,6 +1265,10 @@ class OverlayService : Service() {
         const val G_EDGE_T = "smdash_edge_t"
         /** Settings.Global flag the patched stock writes: 1 = it is suppressing its dashboard. */
         const val G_SUPPRESS = "smdash_suppress"
+        /** "<gravity>,<visible px>" of Screenmate's sidebar, written by the patched stock (hook smSidebar). */
+        const val G_SIDEBAR = "smdash_sidebar"
+        /** clear space kept between the open sidebar and a tile that stepped aside for it, px */
+        const val SIDEBAR_GAP = 16
         /** STATE still arriving this long after suppression began ⇒ the flag is stale. */
         const val SUPPRESS_STALE_MS = 3000L
         /** set the manual transparency override; float extra "v" in 0..0.8, or <0 to clear (follow stock) */
