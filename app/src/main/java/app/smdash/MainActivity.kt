@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -34,13 +35,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import app.smdash.ui.TuningScreen
@@ -170,22 +175,56 @@ private fun UpdateCard(ctx: android.content.Context, s: Strings) {
     var failed by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var target by remember { mutableStateOf("") }
+    var needs by remember { mutableStateOf("") }
     var stock by remember { mutableStateOf("") }
-    var tick by remember { mutableStateOf(0) }
+    var updating by remember { mutableStateOf(false) }
+    var tappedAt by remember { mutableStateOf(0L) } // bridges the moment until the service picks the tap up
 
-    LaunchedEffect(tick) {
-        stock = withContext(Dispatchers.IO) { UpdateChecker.stockVersion(ctx) }
-        status = runCatching {
-            Settings.Global.getString(ctx.contentResolver, UpdateChecker.GLOBAL_STATUS)
-        }.getOrNull().orEmpty()
-        target = runCatching {
-            Settings.Global.getString(ctx.contentResolver, UpdateChecker.GLOBAL_LATEST)
-        }.getOrNull().orEmpty()
+    fun global(key: String) = runCatching { Settings.Global.getString(ctx.contentResolver, key) }.getOrNull().orEmpty()
+    fun reload() {
+        status = global(UpdateChecker.GLOBAL_STATUS)
+        target = global(UpdateChecker.GLOBAL_LATEST)
+        needs = global(UpdateChecker.GLOBAL_NEEDS_STOCK)
+        updating = UpdateChecker.isUpdating || SystemClock.elapsedRealtime() - tappedAt < 3000
+    }
+    fun check() {
+        if (checking) return
+        checking = true
+        failed = false
+        CoroutineScope(Dispatchers.IO).launch {
+            val box = UpdateChecker.stockVersion(ctx)
+            withContext(Dispatchers.Main) { stock = box }
+            val ok = runCatching { UpdateChecker.check(ctx, force = true) }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                checking = false
+                failed = !ok
+                reload()
+            }
+        }
+    }
+
+    // The verdict and the progress live in Settings.Global: whoever runs the check or the install (this
+    // card, PatchService, the overlay) publishes there, so the card just follows it while it is on screen.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        // Every time the screen comes up, not just when it is created: "Start overlay" only moves it to the
+        // back, and it can stay there for days while the box updates.
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            // Look for a release right away: after a Screenmate update this screen is where the user lands,
+            // and the last stored verdict ("up to date") is the one thing that is certainly stale.
+            check()
+            while (true) {
+                reload()
+                delay(1000)
+            }
+        }
     }
 
     val mine = UpdateChecker.currentVersion(ctx)
     val need = Patcher.REQUIRED_STOCK_PREFIX
     val stockOk = stock.isEmpty() || stock.startsWith(need)
+    val red = TextStyle(color = Color(0xFFF2564B), fontSize = 13.sp, textAlign = TextAlign.Center)
+    val grey = TextStyle(color = Color(0xFF9AA0A6), fontSize = 13.sp, textAlign = TextAlign.Center)
 
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -194,67 +233,28 @@ private fun UpdateCard(ctx: android.content.Context, s: Strings) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         BasicText(s.updTitle, style = TextStyle(color = Color.White, fontSize = 16.sp))
-        BasicText(
-            "SM Dash $mine" + if (stock.isNotEmpty()) "   ·   Screenmate $stock" else "",
-            style = TextStyle(color = Color(0xFF9AA0A6), fontSize = 13.sp, textAlign = TextAlign.Center),
-        )
+        BasicText("SM Dash $mine" + if (stock.isNotEmpty()) "   ·   Screenmate $stock" else "", style = grey)
         if (!stockOk) {
-            // The box moved on without us: say so plainly, with both versions.
-            BasicText(
-                s.updStockGonePrefix + need,
-                style = TextStyle(color = Color(0xFFF2564B), fontSize = 13.sp, textAlign = TextAlign.Center),
-            )
+            // Say plainly which side is behind: the box moved on without us, or it has yet to update.
+            val behind = Patcher.stockVsRequired(stock) < 0
+            BasicText((if (behind) s.updNeedStockPrefix else s.updStockGonePrefix) + need, style = red)
         }
         when {
-            checking -> BasicText(s.updChecking, style = TextStyle(color = Color(0xFF9AA0A6), fontSize = 13.sp))
-            failed -> BasicText(
-                s.updFailed,
-                style = TextStyle(color = Color(0xFFF2564B), fontSize = 13.sp, textAlign = TextAlign.Center),
-            )
-            status == "available" && target.isNotEmpty() ->
+            updating -> BasicText(if (status == "installing") s.updInstalling else s.updDownloading, style = grey)
+            checking -> BasicText(s.updChecking, style = grey)
+            failed -> BasicText(s.updFailed, style = red)
+            // isNewer: the verdict outlives a reinstall by hand and could offer the version already here
+            status == "available" && UpdateChecker.isNewer(target, mine) ->
                 Btn(s.updAvailPrefix + target, Color(0xFF2E7D5B)) {
-                    ctx.sendBroadcast(
-                        Intent(OverlayService.ACTION_DO_UPDATE).setPackage(ctx.packageName),
-                    )
-                    // Don't fake a "checking" spinner here: the install runs in the service and
-                    // publishes its own progress (downloading/installing) into the globals. Just
-                    // re-read them — an install that replaces our process never comes back to
-                    // clear a local flag, which is exactly how this used to hang forever.
-                    tick++
+                    tappedAt = SystemClock.elapsedRealtime()
+                    updating = true
+                    PatchService.startUpdate(ctx)
                 }
-            status == "blocked_stock" -> {
-                val needs = runCatching {
-                    Settings.Global.getString(ctx.contentResolver, UpdateChecker.GLOBAL_NEEDS_STOCK)
-                }.getOrNull().orEmpty()
-                BasicText(
-                    s.updNeedStockPrefix + needs,
-                    style = TextStyle(color = Color(0xFFF2564B), fontSize = 13.sp, textAlign = TextAlign.Center),
-                )
-            }
+            status == "blocked_stock" -> BasicText(s.updNeedStockPrefix + needs, style = red)
+            status == "error" -> BasicText(s.updError, style = red)
             status == "current" ->
                 BasicText(s.updCurrent, style = TextStyle(color = Color(0xFF7FE0B4), fontSize = 13.sp))
         }
-        Btn(s.updCheck, Color(0xFF33343A)) {
-            if (!checking) {
-                checking = true
-                failed = false
-                CoroutineScope(Dispatchers.IO).launch {
-                    // check() leaves the verdict in Settings.Global and returns quietly on a network
-                    // hiccup, so "did anything change?" is the only honest success signal.
-                    val before = runCatching {
-                        Settings.Global.getString(ctx.contentResolver, UpdateChecker.GLOBAL_STATUS)
-                    }.getOrNull().orEmpty()
-                    runCatching { UpdateChecker.check(ctx, force = true) }
-                    val after = runCatching {
-                        Settings.Global.getString(ctx.contentResolver, UpdateChecker.GLOBAL_STATUS)
-                    }.getOrNull().orEmpty()
-                    withContext(Dispatchers.Main) {
-                        checking = false
-                        failed = after.isEmpty() && before.isEmpty()
-                        tick++
-                    }
-                }
-            }
-        }
+        Btn(s.updCheck, Color(0xFF33343A), enabled = !updating) { check() }
     }
 }

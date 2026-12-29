@@ -59,10 +59,14 @@ object Patcher {
     // dc6b3376… = v0.46: + smSidebar — the stock's sidebar (OverlaySidebar = sidebar/n) writes
     // Settings.Global smdash_sidebar = "<gravity>,<visible px>" as its spring starts (T), and "closed"
     // when its window attaches/detaches, so OverlayService steps our tile out of its way.
-    const val PATCHED_MD5 = "dc6b3376da26be75942e3ef128928cda"
+    // 5401b7c4… = v0.47: stock **1.23** (2026-12-27 firmware). Same code under every hook; this time R8
+    // moved the packages AROUND the hosts (o0→n0, p0→o0, …), including the app-context holder our own
+    // smSuppress calls — port_rename.py now proves every reference our lines make, not just the hosts.
+    const val PATCHED_MD5 = "5401b7c4c282f2e11dfbae0b780cb450"
 
     // ── Second patch (since stock 1.19): Screenmate's settings UI is its own app, co.screenmate.settings,
-    // updated on its own (an UPDATED_SYSTEM_APP in /data/app). We bind-mount a patched copy whose
+    // updated on its own: in /data/app after an Updater install, in /system_ext when it came with the
+    // firmware (1.1.3 did). We bind-mount a patched copy whose
     // "Display" section hosts the SM DASH panel (SmdashPanel in classes2.dex + thumbnails). It is
     // strictly BEST-EFFORT: the dashboard data never depends on it, so a missing/failed/mismatched
     // settings patch only logs — apply() still succeeds.
@@ -75,25 +79,26 @@ object Patcher {
     //             section/display/B) + SmdashPanel.inject(this) at the top of B.e() (v0.43)
     // 1fccd727… = the same build + the panel's "Full-screen turn signals" switch and band sliders
     // fc379f2e… = + the Demo button (bands flash right/left in turn) and the two sliders side by side (v0.44)
-    const val SETTINGS_PATCHED_MD5 = "fc379f2e7cfe3019c7ca433aed9b4d20"
+    // 34e94ac2… = settings 1.1.3 build 1800000005 (2026-12-27 firmware), same hook in the same B.e() (v0.47)
+    const val SETTINGS_PATCHED_MD5 = "34e94ac24cc48025b5d55c7d7dc735b1"
     // EXACT match only, never a prefix: the mount swaps the whole APK, so putting our build over a
     // different settings app would run old code against the new app's data — it could take the user's
     // Screenmate settings down. On any other version we skip the panel.
     // Match the versionCode, not just the name: Screenmate shipped two different "1.1.2" builds
     // (1800000003 → 1800000004, Nov 2026), and v0.42 checked only the name.
-    const val REQUIRED_SETTINGS_VERSION = "1.1.2"
-    const val REQUIRED_SETTINGS_VERSION_CODE = "1800000004"
+    const val REQUIRED_SETTINGS_VERSION = "1.1.3"
+    const val REQUIRED_SETTINGS_VERSION_CODE = "1800000005"
 
     // The patch is built for one stock Screenmate version (its smali hooks are ported onto that code).
     // On a MISMATCHED stock it would mount but silently fail — the data hook never fires, so the
     // overlay sits in the demo animation forever (seen in a real user's diagnostic report). We refuse
     // to mount unless the stock version matches, and tell the user (directionally) to update
     // Screenmate (if older) or wait for a new SM Dash (if newer). Bump this on every re-base.
-    const val REQUIRED_STOCK_PREFIX = "1.22"
+    const val REQUIRED_STOCK_PREFIX = "1.23"
     // The exact build the patch was made from. The mount swaps the whole APK, so a different build
     // under the same name (Screenmate already did that once with its settings app) would run our code
     // against its manifest and resources. Bump together with REQUIRED_STOCK_PREFIX.
-    const val REQUIRED_STOCK_VERSION_CODE = "1800000006"
+    const val REQUIRED_STOCK_VERSION_CODE = "1800000007"
 
     /** Since 1.19 the PROCESS is named `co.screenmate.app` whatever PackageManager calls the package
      *  (see [STOCK_PKGS]). `pidof` looks for both names. */
@@ -102,12 +107,15 @@ object Patcher {
     /** Since 1.19 Screenmate's settings UI is its own app; the stock dashboard has no Activity at all. */
     private const val SETTINGS_ACTIVITY = "co.screenmate.settings/.ui.activity.MainActivity"
 
+    /** Long enough to walk up to the box and answer its "Allow USB debugging?" dialog. */
+    private const val ADB_CONNECT_TIMEOUT_MS = 60_000L
+
     /** guards apply()/revert() against overlapping runs (rapid taps, boot firing mid-tap, …) */
     private val running = AtomicBoolean(false)
 
     /** Compare a stock versionName against [REQUIRED_STOCK_PREFIX], component-wise numeric:
      *  <0 = older (e.g. 1.7 vs 1.8), >0 = newer (e.g. 1.9 vs 1.8), 0 = same line. */
-    private fun stockVsRequired(ver: String): Int {
+    fun stockVsRequired(ver: String): Int {
         fun parts(v: String) = v.trim().split('.', '-').map { seg -> seg.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
         val a = parts(ver); val b = parts(REQUIRED_STOCK_PREFIX)
         for (i in 0 until maxOf(a.size, b.size)) {
@@ -178,6 +186,20 @@ object Patcher {
     }
 
     /**
+     * Give our [staged] copy the SELinux context of the pristine [target] it is about to be bound over:
+     * the platform_app process must be able to mmap it. The context depends on where the APK lives, and
+     * that MOVES between versions (/data/app → apk_data_file, /system_ext → system_file) — so read it
+     * live, and before EVERY mount: the same build can come back in another partition after a firmware
+     * update, while our staged copy (same md5) is not pushed again. Call with our layers peeled off.
+     */
+    private fun Dadb.copyContext(target: String, staged: String) {
+        val ctx = sh("ls -Zd '$target' 2>/dev/null").trim()
+            .split(Regex("\\s+")).firstOrNull { it.count { c -> c == ':' } >= 3 }
+            ?: if (target.startsWith("/data/")) "u:object_r:apk_data_file:s0" else "u:object_r:system_file:s0"
+        sh("chmod 644 $staged; chcon '$ctx' $staged")
+    }
+
+    /**
      * Mount the SM DASH panel into Screenmate's own settings app (stock 1.19+). Best-effort by design:
      * every failure path only logs and returns, the caller's apply() result does not depend on it.
      * Skips silently on firmware without a separate settings app (≤1.18 hosted the panel in the stock).
@@ -207,15 +229,11 @@ object Patcher {
                 ctx.assets.open(SETTINGS_ASSET).use { i -> tmp.outputStream().use { i.copyTo(it) } }
                 dadb.push(tmp, SETTINGS_STAGED, "644".toInt(8), System.currentTimeMillis())
                 tmp.delete()
-                // /data/app → apk_data_file; copy whatever the live target carries, like the stock path
-                val tctx = dadb.sh("ls -Zd '$target' 2>/dev/null").trim()
-                    .split(Regex("\\s+")).firstOrNull { it.count { c -> c == ':' } >= 3 }
-                    ?: "u:object_r:apk_data_file:s0"
-                dadb.sh("chmod 644 $SETTINGS_STAGED; chcon '$tctx' $SETTINGS_STAGED")
             }
             if (dadb.md5(SETTINGS_STAGED) != SETTINGS_PATCHED_MD5) { log(s.panelFailed); return }
             dadb.sh("[ -f $SETTINGS_BACKUP ] || cp '$target' $SETTINGS_BACKUP")
             dadb.peelMounts(target)
+            dadb.copyContext(target, SETTINGS_STAGED)
             dadb.sh("mount -o bind $SETTINGS_STAGED '$target'")
             if (dadb.md5(target) != SETTINGS_PATCHED_MD5) {
                 dadb.sh("umount -l '$target' 2>/dev/null")
@@ -294,6 +312,9 @@ object Patcher {
             }
             DashStore.noRoot.value = false
             log(s.rootOk)
+            // Before anything can refuse below: the update card keeps its verdict in Settings.Global, and a
+            // box we can't patch yet (another Screenmate version) is the one that needs that card most.
+            dadb.sh("pm grant --user 10 app.smdash android.permission.WRITE_SECURE_SETTINGS")
 
             // Android 11+ revokes an adb authorization that goes unused for 7 days, and then the box
             // pops "Allow USB debugging?" at the next boot — our key is only used on boot/apply, so a box
@@ -361,11 +382,7 @@ object Patcher {
                 return false
             }
 
-            // 1. stage the patched APK in /data (once; re-push if missing/wrong). It must carry the
-            //    SAME SELinux context as the TARGET so the platform_app process can mmap it once bound.
-            //    That context depends on where the stock lives, and it MOVES between stock versions:
-            //    v1.8 was at /data/app (apk_data_file); v1.9 moved back to /system_ext (system_file).
-            //    So we read the live target's context and copy it, instead of hardcoding either one.
+            // 1. stage the patched APK in /data (once; re-push if missing/wrong).
             if (dadb.md5(PATCHED) != PATCHED_MD5) {
                 log(s.unpacking)
                 val tmp = File(ctx.cacheDir, "patched_stock.apk")
@@ -373,10 +390,6 @@ object Patcher {
                 log(s.uploading)
                 dadb.push(tmp, PATCHED, "644".toInt(8), System.currentTimeMillis())
                 tmp.delete()
-                val tctx = dadb.sh("ls -Zd '$target' 2>/dev/null").trim()
-                    .split(Regex("\\s+")).firstOrNull { it.count { c -> c == ':' } >= 3 }
-                    ?: "u:object_r:system_file:s0"
-                dadb.sh("chmod 644 $PATCHED; chcon '$tctx' $PATCHED")
             }
             // integrity gate: never mount a corrupt file — that would break the stock dashboard
             if (dadb.md5(PATCHED) != PATCHED_MD5) { log(s.corrupt); return false }
@@ -396,6 +409,7 @@ object Patcher {
                     "[ \"\$m\" = \"\$p\" ] && break; p=\$m; " +
                     "umount '$target' 2>/dev/null; umount -l '$target' 2>/dev/null; n=\$((n+1)); done",
             )
+            dadb.copyContext(target, PATCHED)
             dadb.sh("mount -o bind $PATCHED '$target'")
             if (dadb.md5(target) != PATCHED_MD5) {
                 dadb.sh("umount -l '$target' 2>/dev/null")
@@ -493,9 +507,13 @@ object Patcher {
      */
     fun installApk(ctx: Context, apk: File, log: (String) -> Unit): Boolean {
         var dadb: Dadb? = null
+        var installing = false
         try {
             dadb = Dadb.create("127.0.0.1", 5555, keyPair(ctx))
-            if (!dadb.sh("id").contains("uid=0")) { log("no root adbd"); return false }
+            // The first command also connects and authorizes, and dadb has no timeouts: with our key not
+            // (or no longer) allowed, adbd stays silent behind its "Allow USB debugging?" dialog forever.
+            val id = firstShell(dadb, "id") ?: run { log("adbd does not answer"); return false }
+            if (!id.contains("uid=0")) { log("no root adbd"); return false }
             val remote = "$WORK/update.apk"
             dadb.sh("mkdir -p $WORK")
             log("pushing apk")
@@ -506,16 +524,30 @@ object Patcher {
             // -d would strip PackageManager's anti-rollback guard. The shell response may be cut off when
             // our process dies mid-install — treat a thrown/killed call as "in progress", not failure;
             // the fresh version reconciles the status on restart.
+            installing = true
             val out = runCatching { dadb.sh("pm install -r $remote 2>&1") }.getOrDefault("")
             log("pm result: ${out.trim().take(200)}")
             // Success OR an empty/cut-off response (we were killed) both count as "went through".
             return out.contains("Success", true) || out.isBlank()
         } catch (e: Exception) {
-            // A dead socket here usually means the install killed us — the update is really happening.
-            Log.i(TAG, "installApk connection dropped (likely mid-install)", e)
-            return true
+            // A socket that dies once pm runs means the install is replacing us — the update is really
+            // happening. Before that (adbd off, push failed) it is a plain failure and must be shown.
+            Log.i(TAG, "installApk: connection dropped, installing=$installing", e)
+            return installing
         } finally {
             runCatching { dadb?.close() }
+        }
+    }
+
+    /** Run the first command of a connection, giving up after [ADB_CONNECT_TIMEOUT_MS] (null). A call
+     *  that hangs can't be interrupted, so it is left behind on a daemon thread. */
+    private fun firstShell(dadb: Dadb, cmd: String): String? {
+        val task = java.util.concurrent.FutureTask { dadb.sh(cmd) }
+        Thread(task, "adb-connect").apply { isDaemon = true }.start()
+        return try {
+            task.get(ADB_CONNECT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: java.util.concurrent.TimeoutException) {
+            null
         }
     }
 

@@ -31,7 +31,7 @@ object UpdateChecker {
     // there in the Location header, so we learn the latest version without the rate-limited API.
     private const val LATEST_URL = "https://github.com/$REPO/releases/latest"
 
-    // Stable "latest asset" URL — always serves the newest SMDashPatcher.apk (we clobber every tag).
+    // Stable "latest asset" URL — always serves the newest release's SMDashPatcher.apk.
     const val APK_URL = "https://github.com/$REPO/releases/latest/download/SMDashPatcher.apk"
 
     /** Machine-readable "which Screenmate does each release need" manifest, kept in the repo. Served
@@ -52,6 +52,10 @@ object UpdateChecker {
     /** True while performUpdate() runs — so a concurrent check() won't clobber the progress status,
      *  and a second tap can't launch a second overlapping download+install. */
     private val updating = AtomicBoolean(false)
+
+    /** An install is really running in this process. The status in Settings.Global can't tell that: it
+     *  survives a process killed mid-download and would say "downloading" forever. */
+    val isUpdating: Boolean get() = updating.get()
 
     private fun putGlobal(ctx: Context, key: String, value: String) {
         runCatching { Settings.Global.putString(ctx.contentResolver, key, value) }
@@ -197,21 +201,24 @@ object UpdateChecker {
     /**
      * Check for a newer release and publish the verdict to Settings.Global. [force] bypasses the
      * throttle (used when the user explicitly opens the panel). Blocking — call off the main thread.
+     * Returns false only when GitHub could not be reached: the globals then still hold the LAST verdict,
+     * and a stale "current" next to a newer Screenmate reads as "you are up to date".
      */
-    fun check(ctx: Context, force: Boolean = false) {
-        if (updating.get()) return // don't overwrite downloading/installing status mid-update
+    fun check(ctx: Context, force: Boolean = false): Boolean {
+        if (updating.get()) return true // don't overwrite downloading/installing status mid-update
         val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
-        if (!force && now - p.getLong(PREF_LAST_CHECK, 0) < MIN_INTERVAL_MS) return
+        if (!force && now - p.getLong(PREF_LAST_CHECK, 0) < MIN_INTERVAL_MS) return true
         p.edit().putLong(PREF_LAST_CHECK, now).apply()
 
-        val pl = plan(ctx) ?: return // network hiccup: leave the last verdict untouched
-        if (updating.get()) return // an update started while we were fetching — don't clobber its status
+        val pl = plan(ctx) ?: return false // network hiccup: leave the last verdict untouched
+        if (updating.get()) return true // an update started while we were fetching — don't clobber its status
         putGlobal(ctx, GLOBAL_LATEST, pl.offer)
         putGlobal(ctx, GLOBAL_STATUS, pl.status)
         putGlobal(ctx, GLOBAL_NEEDS_STOCK, pl.needsStock)
         Log.i(TAG, "check: offer=${pl.offer} status=${pl.status} needsStock='${pl.needsStock}' " +
             "current=${currentVersion(ctx)} stock=${stockVersion(ctx)}")
+        return true
     }
 
     /**
@@ -225,6 +232,9 @@ object UpdateChecker {
         // with OUR key. A single-flight guard also prevents two downloads racing on the same cache file.
         if (!updating.compareAndSet(false, true)) { Log.i(TAG, "update already running"); return }
         val apk = File(ctx.cacheDir, "smdash_update.apk")
+        // Say so at once: resolving the target below can take many seconds on a bad link, and a button
+        // that shows nothing gets tapped again.
+        putGlobal(ctx, GLOBAL_STATUS, "downloading")
         try {
             // Re-plan rather than trusting whatever status is sitting in Settings.Global: this action
             // is exported (the stock-process panel must reach it), so anyone can fire it, and the
@@ -241,7 +251,6 @@ object UpdateChecker {
                 return
             }
             if (pl.status != "available") { putGlobal(ctx, GLOBAL_STATUS, "current"); return }
-            putGlobal(ctx, GLOBAL_STATUS, "downloading")
             // Download THAT version's asset, not "latest" — on an older box the newest compatible
             // release may be several tags behind the newest release.
             if (!download(apkUrlFor(pl.offer), apk)) {

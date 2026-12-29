@@ -85,6 +85,9 @@ data class Strings(
     val updNeedStockPrefix: String,
     val updStockGonePrefix: String,
     val updFailed: String,
+    val updDownloading: String,
+    val updInstalling: String,
+    val updError: String,
 ) {
     companion object {
         fun of(ru: Boolean): Strings = if (ru) RU else EN
@@ -169,6 +172,9 @@ data class Strings(
             updNeedStockPrefix = "Needs Screenmate ",
             updStockGonePrefix = "⚠ Screenmate updated — this build is for ",
             updFailed = "Couldn't reach GitHub — check the connection and retry",
+            updDownloading = "Downloading the update…",
+            updInstalling = "Installing — SM Dash will restart",
+            updError = "Update failed. Check the connection and that “Allow rooted debugging” is on (Developer options), then try again",
         )
 
         val RU = Strings(
@@ -244,6 +250,9 @@ data class Strings(
             updNeedStockPrefix = "Требуется Screenmate ",
             updStockGonePrefix = "⚠ Screenmate обновился — эта сборка под ",
             updFailed = "Не достучался до GitHub — проверь связь и повтори",
+            updDownloading = "Загружаю обновление…",
+            updInstalling = "Устанавливаю — SM Dash перезапустится",
+            updError = "Обновить не удалось. Проверьте связь и что в разделе для разработчиков включено «Allow rooted debugging», затем повторите",
         )
     }
 }
